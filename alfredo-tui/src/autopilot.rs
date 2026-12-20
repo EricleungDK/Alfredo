@@ -16,8 +16,9 @@ use crate::{
 pub mod failure;
 use failure::{
     context_failure, held_or_done, interrupted_reason, last_failure_line, no_change_stop,
-    reentry_fix, reentry_resume_refusal, repairable_stop, run_usage, sandbox_failure, stuck_next,
-    too_large_failure, unreachable_failure, BUDGET_EXHAUSTED, INTERRUPTED, NO_CHANGE_STOP,
+    record_plan_attempt, reentry_fix, reentry_resume_refusal, repairable_stop, run_usage,
+    sandbox_failure, stuck_next, too_large_failure, unreachable_failure, BUDGET_EXHAUSTED,
+    INTERRUPTED, NO_CHANGE_STOP,
 };
 pub(crate) use failure::{failure_detail, title_failure_line};
 #[path = "autopilot_refusal.rs"]
@@ -92,9 +93,12 @@ struct Saved {
     /// Single re-plan error written by older builds; read-only.
     #[serde(default)]
     plan_error: Option<String>,
-    /// Validation errors of every rejected planning attempt, in order.
+    /// Errors of every rejected planning attempt, in order (the last one too, #798).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     plan_errors: Vec<String>,
+    /// Planner metrics of the rejected attempts the server reported (#798).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plan_metrics: Vec<crate::metrics::Metrics>,
     #[serde(default)]
     plan_request: Option<String>,
     #[serde(default)]
@@ -1001,6 +1005,7 @@ impl Autopilot {
             plan_attempts: 0,
             plan_error: None,
             plan_errors: vec![],
+            plan_metrics: vec![],
             plan_request: None,
             save_request: None,
             first: ids.first().copied(),
@@ -1946,6 +1951,7 @@ impl Autopilot {
             let saved = self.saved.as_mut().unwrap();
             saved.plan_attempts += 1;
             saved.plan_request = None;
+            record_plan_attempt(saved, &error, tasks.planner.metrics.as_ref());
             if error.contains(crate::worker::NO_COMMITS)
                 || error.contains(crate::provider::MISSING_MODEL_MARKER)
                 || crate::provider::is_context_failure(&error)
@@ -1962,7 +1968,6 @@ impl Autopilot {
                     ),
                 );
             } else {
-                saved.plan_errors.push(error);
                 self.persist();
             }
             return Ok(None);
@@ -1993,6 +1998,7 @@ impl Autopilot {
             .prepare_command(&text, &saved.model)?
             .ok_or("Planner command unavailable")?;
         self.saved.as_mut().unwrap().plan_request = Some(intent.correlation().to_string());
+        tasks.planner.metrics = None; // An attempt that never generates reports none (#798).
         Ok(Some((
             format!("plan-{}", saved.plan_attempts),
             text,

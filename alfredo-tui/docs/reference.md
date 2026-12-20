@@ -260,7 +260,7 @@ name that does not exist exits 2 with `use --new-mission NAME to create it`). Ea
 line on stderr (`plan drafted`, `#1 approved`, `#1 check failed → repair #3`; a repair
 names its trigger: `check failed`, `no files changed` or `worker failed`;
 `done 2/2 alfredo/go-ab12`). On exit stdout carries exactly one JSON object:
-`{model, state, goal, branch, accepted, total, repairs, failed:[{id,title,reason[,last_failure]}], usage[, changes]}` with
+`{model, state, goal, branch, accepted, total, repairs, failed:[{id,title,reason[,last_failure][,check][,failing_lines][,planning_errors][,planner_usage]}], usage[, changes]}` with
 `state` one of `done`, `partial`, `failed` or `paused`. `usage` is
 `{prompt_tokens, completion_tokens, model_seconds}`, the same totals as the `/go` summary line:
 planner, worker and repair calls summed from the server's `prompt_eval_count`, `eval_count`
@@ -274,7 +274,18 @@ sandbox, Ollama unreachable, model not installed; these print `Error: …` on st
 nothing on stdout, checked before planning with the `--doctor` model checks). A failed
 task that ends with its repair budget spent, after two no-change repairs (or a failed worker) adds `last_failure`, the same bounded one-line
 summary the TUI shows (for example `No files changed: …` or `Check failed (exit 1): stderr: AssertionError`; a failed check ends with its key error line), and `reason`
-and the `#1 failed: …` stderr line end with `; last failure: <that line>`. A failed
+and the `#1 failed: …` stderr line end with `; last failure: <that line>`. Such a task's
+entry also keeps, so the failure can be diagnosed once the state directory is gone,
+`check` (the failed attempt's check argv as an array of strings, at most 64 arguments of
+1024 bytes each) and `failing_lines` (that check's failing test names, assertion/error
+lines and `-`/`+` diff lines, as the repair prompt's "What is still failing" section picks
+them: an array of at most 30 lines, 2 KiB in all). A run that failed while planning (no
+plan saved) adds to its `{id:null,title:"autopilot"}` entry `planning_errors` (every
+planning attempt's error in order, with the parser or validation detail, each at most
+1024 bytes) and `planner_usage` (the same `{prompt_tokens, completion_tokens,
+model_seconds}` shape as `usage`, summed over the planning attempts; the run's `usage`
+counts only a saved plan's planner call, so it stays `null` here). Each field is left out
+when there is nothing recorded for it. A failed
 run ends with `failed 0/0: <reason>` on stderr as well as in the JSON. When autopilot
 pauses itself (a command it could not record, such as `Command history capacity
 reached; start another conversation`, or a refusal it cannot get past), the reason is

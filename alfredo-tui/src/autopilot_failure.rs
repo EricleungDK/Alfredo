@@ -1,4 +1,4 @@
-use super::{clean, Family, Saved, Settled};
+use super::{clean, Autopilot, Family, Phase, Saved, Settled};
 use crate::{
     task_control::TaskControl,
     tasks::{Snapshot, Task, TaskStatus},
@@ -308,4 +308,104 @@ pub(super) fn stuck_next(detail: &str, head: u64) -> String {
     } else {
         format!("Try a larger model, /repair {head} <hint>, or raise --max-repairs")
     }
+}
+
+/// Record a rejected planning attempt (#798): its error, and the planner's metrics for
+/// it when the server reported any (autopilot clears them before each attempt).
+pub(super) fn record_plan_attempt(
+    saved: &mut Saved,
+    error: &str,
+    metrics: Option<&crate::metrics::Metrics>,
+) {
+    saved.plan_errors.push(error.to_owned());
+    saved.plan_metrics.extend(metrics.cloned());
+}
+
+/// Longest planning error, check argument or failing line kept for headless `failed[]`.
+const DETAIL_LIMIT: usize = 1024;
+/// Most check arguments kept for headless `failed[]`.
+const CHECK_ARGS_LIMIT: usize = 64;
+
+/// What a run that failed while planning keeps for diagnosis (#798).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanningFailure {
+    /// Every planning attempt's error, in order, each bounded.
+    pub errors: Vec<String>,
+    /// The planner's usage summed over the attempts; `None` when the server reported none.
+    pub usage: Option<crate::metrics::Usage>,
+}
+
+impl Autopilot {
+    /// The planning errors and planner usage of a run that failed before any plan was
+    /// saved; `None` for any other run, or when no attempt recorded an error.
+    #[must_use]
+    pub fn planning_failure(&self) -> Option<PlanningFailure> {
+        let saved = self
+            .saved
+            .as_ref()
+            .filter(|saved| saved.phase == Phase::Failed && saved.first.is_none())?;
+        let errors: Vec<String> = saved
+            .plan_error
+            .iter()
+            .chain(&saved.plan_errors)
+            .map(|error| clean(error, DETAIL_LIMIT))
+            .collect();
+        if errors.is_empty() {
+            return None;
+        }
+        let usage = saved
+            .plan_metrics
+            .iter()
+            .filter_map(crate::metrics::Usage::from_metrics)
+            .reduce(|mut total, usage| {
+                total.add(&usage);
+                total
+            });
+        Some(PlanningFailure { errors, usage })
+    }
+}
+
+/// The failed head attempt `head`'s check argv and its failing check lines (as
+/// `worker::failing_lines` picks them from the check's output), each bounded, for a
+/// stuck task's headless `failed[]` entry (#798). Each is `None` when not recorded:
+/// no policy, no check run, a passing check, or no line picked.
+#[must_use]
+pub fn head_check_detail(
+    tasks: &TaskControl,
+    head: u64,
+) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let Some(task) = tasks
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.tasks.iter().find(|task| task.id == head))
+        .filter(|task| task.status == TaskStatus::Failed)
+    else {
+        return (None, None);
+    };
+    let check = task.policy.as_ref().map(|policy| {
+        policy
+            .check
+            .iter()
+            .take(CHECK_ARGS_LIMIT)
+            .map(|arg| clean(arg, DETAIL_LIMIT))
+            .collect()
+    });
+    let lines = tasks
+        .store()
+        .evidence(head)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<crate::worker::Evidence>(&raw).ok())
+        .and_then(|evidence| evidence.check)
+        .filter(|receipt| !crate::worker::check_passed(receipt))
+        .and_then(|receipt| crate::worker::output_tail(&receipt))
+        .map(|(_, tail)| crate::worker::failing_lines(&tail))
+        .map(|picked| {
+            picked
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| clean(line, DETAIL_LIMIT))
+                .collect::<Vec<_>>()
+        })
+        .filter(|lines| !lines.is_empty());
+    (check, lines)
 }

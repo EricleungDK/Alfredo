@@ -686,3 +686,93 @@ fn headless_refuses_select_and_doctor_with_exit_2_whatever_else_is_given() {
     assert_eq!(planner_requests(&fixture), 0, "refused before planning");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Issue #798: a stuck task's `failed[]` entry keeps its head attempt's failing check
+/// lines and the check's argv, so the failure can be diagnosed after the state is gone.
+#[test]
+fn a_stuck_tasks_failed_entry_keeps_its_failing_lines_and_check_argv() {
+    let root = repository("faildetail");
+    let fixture = single_task_server(false);
+    let output = go(&root, &fixture, &["--headless", "--max-repairs", "0"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let value = result(&output);
+    let entry = &value["failed"][0];
+    assert_eq!(entry["id"], 1, "{value}");
+    assert_eq!(
+        entry["check"],
+        json!([
+            "/usr/bin/python3",
+            "-B",
+            "-c",
+            "from calc import answer; assert answer() == 42"
+        ]),
+        "{value}"
+    );
+    let lines = entry["failing_lines"]
+        .as_array()
+        .expect("failing_lines array");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.as_str().is_some_and(|l| l.contains("AssertionError"))),
+        "{value}"
+    );
+    // Today's fields are unchanged.
+    assert!(entry["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("repair budget exhausted (0/0)")));
+    assert!(entry["last_failure"].is_string(), "{value}");
+    // Absent data is omitted: this run planned, so it has no planning fields.
+    assert!(entry.get("planning_errors").is_none(), "{value}");
+    assert!(entry.get("planner_usage").is_none(), "{value}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A planner that never returns a plan, reporting `prompt` and `completion` tokens
+/// and 1 s of model time per request.
+fn unplannable_server(prompt: u64, completion: u64) -> Fixture {
+    ollama_fixture::serve(ollama_fixture::reserve(), move |request, _| {
+        if request.path != "POST /api/chat" {
+            return ollama_fixture::running(&["fixture"]);
+        }
+        let frame = json!({"message": {"content": "I cannot plan this."}, "done": true,
+            "prompt_eval_count": prompt, "eval_count": completion,
+            "total_duration": 1_000_000_000u64});
+        Reply::Stream(vec![format!("{frame}\n").into_bytes()], Duration::ZERO)
+    })
+}
+
+/// Issue #798: the planning-failure entry keeps every planning attempt's error (the
+/// parser's detail, not only the plain reason), and the planner's usage summed over
+/// the attempts.
+#[test]
+fn a_planning_failure_entry_keeps_every_attempts_error_and_the_planner_usage() {
+    let root = repository("planfail");
+    let fixture = unplannable_server(100, 7);
+    let output = go(&root, &fixture, &["--headless"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(planner_requests(&fixture), 3);
+    let value = result(&output);
+    assert_eq!(value["state"], "failed", "{value}");
+    let entry = &value["failed"][0];
+    assert_eq!(entry["title"], "autopilot", "{value}");
+    assert!(entry["id"].is_null(), "{value}");
+    let errors = entry["planning_errors"]
+        .as_array()
+        .expect("planning_errors");
+    assert_eq!(errors.len(), 3, "{value}");
+    for error in errors {
+        assert!(
+            error
+                .as_str()
+                .is_some_and(|e| e.starts_with("Invalid plan JSON: ")),
+            "{value}"
+        );
+    }
+    assert_eq!(
+        entry["planner_usage"],
+        json!({"prompt_tokens": 300, "completion_tokens": 21, "model_seconds": 3.0}),
+        "{value}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
