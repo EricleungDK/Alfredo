@@ -286,8 +286,10 @@ plan saved) adds to its `{id:null,title:"autopilot"}` entry `planning_errors` (e
 planning attempt's error in order, with the parser or validation detail, each at most
 1024 bytes) and `planner_usage` (the same `{prompt_tokens, completion_tokens,
 model_seconds}` shape as `usage`, summed over the planning attempts; the run's `usage`
-counts only a saved plan's planner call, so it stays `null` here). Each field is left out
-when there is nothing recorded for it. A failed
+counts only a saved plan's planner call, so its counts stay `null` here). Each field is left
+out when there is nothing recorded for it, except `check`: it is the task's configured
+check argv, so it is present even when the failed attempt never ran its check (then
+`failing_lines` is left out). A failed
 run ends with `failed 0/0: <reason>` on stderr as well as in the JSON. When autopilot
 pauses itself (a command it could not record, such as `Command history capacity
 reached; start another conversation`, or a refusal it cannot get past), the reason is

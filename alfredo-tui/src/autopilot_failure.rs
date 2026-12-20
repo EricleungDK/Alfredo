@@ -367,8 +367,10 @@ impl Autopilot {
 
 /// The failed head attempt `head`'s check argv and its failing check lines (as
 /// `worker::failing_lines` picks them from the check's output), each bounded, for a
-/// stuck task's headless `failed[]` entry (#798). Each is `None` when not recorded:
-/// no policy, no check run, a passing check, or no line picked.
+/// stuck task's headless `failed[]` entry (#798). Both are `None` unless `head` failed.
+/// The argv is then `None` only without a policy (it is the configured check, so it is
+/// kept even when the check never ran); the lines are `None` with no check run, a
+/// passing check, or no line picked.
 #[must_use]
 pub fn head_check_detail(
     tasks: &TaskControl,
