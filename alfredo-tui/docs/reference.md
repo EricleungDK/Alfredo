@@ -21,7 +21,10 @@ run gets a linked `/repair` with the failure summary as reason, bounded by
 `-`/`+` diff lines, at most 30 lines / 2 KiB) before the full prior evidence. A
 failed repair whose files equal its parent attempt's is recorded as `No change
 from previous attempt`, and the next repair says so and starts a fresh Local Agent
-conversation. Repair sampling temperature
+conversation. After two such repairs in a row autopilot starts no further repair for
+that task, even with budget left: it stops like a spent budget, with the reason
+`failed; 2 repairs returned no change; the check may be wrong` (a changed attempt in
+between resets the count). Repair sampling temperature
 stays 0 for the first repair, then steps 0.3 → 0.6 → 0.8 (cap) after two or more
 failed attempts, one extra step after no progress. When a reply hits the
 4096-token limit (`Model output hit the 4096-token limit`), the next repair
@@ -197,7 +200,9 @@ as usual. Interrupted repair runs are not covered yet.
 A failed autopilot summary says why. For a task whose repair budget is spent, the
 summary adds `Last failure:` (one line of the last attempt's recorded cause, such as
 `Model returned no FILE blocks`) and `Next:` (`Try a larger model, /repair ID <hint>,
-or raise --max-repairs`). A planner reply that is not the plan JSON is reported as
+or raise --max-repairs`). A task stopped after two no-change repairs gets the same
+`Last failure:` line and `Next: Check that the task's check is right, then /repair ID
+<hint>, or try a larger model`; `/repair` and `/resume` treat it as a spent budget. A planner reply that is not the plan JSON is reported as
 `The model did not return a valid plan (expected JSON). Try a larger model or /plan
 to inspect its answer`; the parser detail stays in the plan panel, the saved planner outcome and the
 retry feedback sent to the model.
@@ -267,7 +272,7 @@ accepted; 1 partial, failed or interrupted; 2 setup or usage error (`--headless`
 without `--go`, with `--select` or `--doctor`, no repository, no
 sandbox, Ollama unreachable, model not installed; these print `Error: …` on stderr and
 nothing on stdout, checked before planning with the `--doctor` model checks). A failed
-task that ends with its repair budget spent (or a failed worker) adds `last_failure`, the same bounded one-line
+task that ends with its repair budget spent, after two no-change repairs (or a failed worker) adds `last_failure`, the same bounded one-line
 summary the TUI shows (for example `No files changed: …` or `Check failed (exit 1): stderr: AssertionError`; a failed check ends with its key error line), and `reason`
 and the `#1 failed: …` stderr line end with `; last failure: <that line>`. A failed
 run ends with `failed 0/0: <reason>` on stderr as well as in the JSON. When autopilot

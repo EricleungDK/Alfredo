@@ -15,9 +15,9 @@ use crate::{
 #[doc(hidden)]
 pub mod failure;
 use failure::{
-    context_failure, held_or_done, interrupted_reason, last_failure_line, reentry_fix,
-    reentry_resume_refusal, run_usage, sandbox_failure, too_large_failure, unreachable_failure,
-    BUDGET_EXHAUSTED, INTERRUPTED,
+    context_failure, held_or_done, interrupted_reason, last_failure_line, no_change_stop,
+    reentry_fix, reentry_resume_refusal, repairable_stop, run_usage, sandbox_failure, stuck_next,
+    too_large_failure, unreachable_failure, BUDGET_EXHAUSTED, INTERRUPTED, NO_CHANGE_STOP,
 };
 pub(crate) use failure::{failure_detail, title_failure_line};
 #[path = "autopilot_refusal.rs"]
@@ -1090,7 +1090,7 @@ impl Autopilot {
                 .map(|snapshot| {
                     families(snapshot, saved, tasks)
                         .iter()
-                        .filter(|family| matches!(&family.settled, Settled::Stuck(reason) if reason.contains(BUDGET_EXHAUSTED)))
+                        .filter(|family| matches!(&family.settled, Settled::Stuck(reason) if repairable_stop(reason)))
                         .map(|family| format!("/repair {} <hint>", family.head))
                         .collect()
                 })
@@ -2415,7 +2415,7 @@ impl Autopilot {
             };
             lines.push(format!("{glyph} #{}  {title}", family.root));
             if let Some(detail) = detail {
-                let exhausted = detail.contains(BUDGET_EXHAUSTED);
+                let exhausted = repairable_stop(&detail);
                 let interrupted = detail.starts_with(INTERRUPTED);
                 lines.push(format!("      {detail}"));
                 if interrupted {
@@ -2431,10 +2431,7 @@ impl Autopilot {
                             last_failure_line(&failure_detail(tasks, head))
                         ));
                     }
-                    lines.push(format!(
-                        "      Next: Try a larger model, /repair {} <hint>, or raise --max-repairs",
-                        family.head
-                    ));
+                    lines.push(format!("      Next: {}", stuck_next(&detail, family.head)));
                 }
             }
         }
@@ -2546,6 +2543,10 @@ fn families(snapshot: &Snapshot, saved: &Saved, tasks: &TaskControl) -> Vec<Fami
             match head_task.status {
                 TaskStatus::NeedsHumanReview => Settled::Stuck("held for human review".into()),
                 TaskStatus::Rejected => Settled::Stuck("rejected by review".into()),
+                // Two no-change repairs in a row stop the family with budget left (#797).
+                TaskStatus::Failed if no_change_stop(snapshot, head_task) => {
+                    Settled::Stuck(NO_CHANGE_STOP.into())
+                }
                 TaskStatus::Failed if repairs >= saved.repair_limit(root) => {
                     Settled::Stuck(format!(
                         "failed; {BUDGET_EXHAUSTED} ({repairs}/{})",

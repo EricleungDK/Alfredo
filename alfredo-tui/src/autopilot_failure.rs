@@ -257,3 +257,55 @@ pub fn failure_detail(tasks: &TaskControl, head: &Task) -> String {
         .filter(|detail| !detail.trim_end_matches(':').trim().is_empty())
         .unwrap_or_else(|| "worker failed; no detail recorded".into())
 }
+
+/// Repairs in a row that returned the attempt before them unchanged
+/// (`worker::NO_CHANGE`) after which autopilot stops repairing the task (#797): the
+/// next attempt would very likely be identical again, whatever budget is left.
+pub const NO_CHANGE_LIMIT: usize = 2;
+
+pub const CHECK_MAY_BE_WRONG: &str = "the check may be wrong";
+
+/// The stuck reason of a no-change stop; its count is `NO_CHANGE_LIMIT`.
+pub const NO_CHANGE_STOP: &str = "failed; 2 repairs returned no change; the check may be wrong";
+
+/// Whether the failed `head` and the attempts before it, the last `NO_CHANGE_LIMIT` in a
+/// row, each ended "No change from previous attempt" (then the family stops with
+/// `NO_CHANGE_STOP`). A changed attempt in between resets the count. Reads only the
+/// snapshot's run details, never evidence files.
+pub(super) fn no_change_stop(snapshot: &Snapshot, head: &Task) -> bool {
+    let mut task = Some(head);
+    for _ in 0..NO_CHANGE_LIMIT {
+        let attempt = task.filter(|task| {
+            task.status == TaskStatus::Failed
+                && task.repair_of.is_some()
+                && task
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.detail.starts_with(crate::worker::NO_CHANGE))
+        });
+        let Some(attempt) = attempt else {
+            return false;
+        };
+        task = attempt
+            .repair_of
+            .and_then(|parent| snapshot.tasks.iter().find(|t| t.id == parent));
+    }
+    true
+}
+
+/// Whether a stuck family's reason is a repair stop the owner's `/repair` retries: a
+/// spent budget, or two no-change repairs (#797), which `--resume` and the report treat
+/// the same way.
+pub(super) fn repairable_stop(reason: &str) -> bool {
+    reason.contains(BUDGET_EXHAUSTED) || reason.contains(CHECK_MAY_BE_WRONG)
+}
+
+/// The `Next:` advice of a stuck family's report row: a spent budget suggests a larger
+/// model or more repairs; a no-change stop (#797) points at the check first.
+pub(super) fn stuck_next(detail: &str, head: u64) -> String {
+    if detail.contains(CHECK_MAY_BE_WRONG) {
+        format!("Check that the task's check is right, then /repair {head} <hint>, or try a larger model")
+    } else {
+        format!("Try a larger model, /repair {head} <hint>, or raise --max-repairs")
+    }
+}
