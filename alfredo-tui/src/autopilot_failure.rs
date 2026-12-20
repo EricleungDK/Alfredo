@@ -1,4 +1,4 @@
-use super::{clean, Family, Saved, Settled};
+use super::{clean, Autopilot, Family, Phase, Saved, Settled};
 use crate::{
     task_control::TaskControl,
     tasks::{Snapshot, Task, TaskStatus},
@@ -256,4 +256,156 @@ pub fn failure_detail(tasks: &TaskControl, head: &Task) -> String {
         .map(|run| clean(&run.detail, 1780))
         .filter(|detail| !detail.trim_end_matches(':').trim().is_empty())
         .unwrap_or_else(|| "worker failed; no detail recorded".into())
+}
+
+/// Repairs in a row that returned the attempt before them unchanged
+/// (`worker::NO_CHANGE`) after which autopilot stops repairing the task (#797): the
+/// next attempt would very likely be identical again, whatever budget is left.
+pub const NO_CHANGE_LIMIT: usize = 2;
+
+pub const CHECK_MAY_BE_WRONG: &str = "the check may be wrong";
+
+/// The stuck reason of a no-change stop; its count is `NO_CHANGE_LIMIT`.
+pub const NO_CHANGE_STOP: &str = "failed; 2 repairs returned no change; the check may be wrong";
+
+/// Whether the failed `head` and the attempts before it, the last `NO_CHANGE_LIMIT` in a
+/// row, each ended "No change from previous attempt" (then the family stops with
+/// `NO_CHANGE_STOP`). A changed attempt in between resets the count. Reads only the
+/// snapshot's run details, never evidence files.
+pub(super) fn no_change_stop(snapshot: &Snapshot, head: &Task) -> bool {
+    let mut task = Some(head);
+    for _ in 0..NO_CHANGE_LIMIT {
+        let attempt = task.filter(|task| {
+            task.status == TaskStatus::Failed
+                && task.repair_of.is_some()
+                && task
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.detail.starts_with(crate::worker::NO_CHANGE))
+        });
+        let Some(attempt) = attempt else {
+            return false;
+        };
+        task = attempt
+            .repair_of
+            .and_then(|parent| snapshot.tasks.iter().find(|t| t.id == parent));
+    }
+    true
+}
+
+/// Whether a stuck family's reason is a repair stop the owner's `/repair` retries: a
+/// spent budget, or two no-change repairs (#797), which `--resume` and the report treat
+/// the same way.
+pub(super) fn repairable_stop(reason: &str) -> bool {
+    reason.contains(BUDGET_EXHAUSTED) || reason.contains(CHECK_MAY_BE_WRONG)
+}
+
+/// The `Next:` advice of a stuck family's report row: a spent budget suggests a larger
+/// model or more repairs; a no-change stop (#797) points at the check first.
+pub(super) fn stuck_next(detail: &str, head: u64) -> String {
+    if detail.contains(CHECK_MAY_BE_WRONG) {
+        format!("Check that the task's check is right, then /repair {head} <hint>, or try a larger model")
+    } else {
+        format!("Try a larger model, /repair {head} <hint>, or raise --max-repairs")
+    }
+}
+
+/// Record a rejected planning attempt (#798): its error, and the planner's metrics for
+/// it when the server reported any (autopilot clears them before each attempt).
+pub(super) fn record_plan_attempt(
+    saved: &mut Saved,
+    error: &str,
+    metrics: Option<&crate::metrics::Metrics>,
+) {
+    saved.plan_errors.push(error.to_owned());
+    saved.plan_metrics.extend(metrics.cloned());
+}
+
+/// Longest planning error, check argument or failing line kept for headless `failed[]`.
+const DETAIL_LIMIT: usize = 1024;
+/// Most check arguments kept for headless `failed[]`.
+const CHECK_ARGS_LIMIT: usize = 64;
+
+/// What a run that failed while planning keeps for diagnosis (#798).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanningFailure {
+    /// Every planning attempt's error, in order, each bounded.
+    pub errors: Vec<String>,
+    /// The planner's usage summed over the attempts; `None` when the server reported none.
+    pub usage: Option<crate::metrics::Usage>,
+}
+
+impl Autopilot {
+    /// The planning errors and planner usage of a run that failed before any plan was
+    /// saved; `None` for any other run, or when no attempt recorded an error.
+    #[must_use]
+    pub fn planning_failure(&self) -> Option<PlanningFailure> {
+        let saved = self
+            .saved
+            .as_ref()
+            .filter(|saved| saved.phase == Phase::Failed && saved.first.is_none())?;
+        let errors: Vec<String> = saved
+            .plan_error
+            .iter()
+            .chain(&saved.plan_errors)
+            .map(|error| clean(error, DETAIL_LIMIT))
+            .collect();
+        if errors.is_empty() {
+            return None;
+        }
+        let usage = saved
+            .plan_metrics
+            .iter()
+            .filter_map(crate::metrics::Usage::from_metrics)
+            .reduce(|mut total, usage| {
+                total.add(&usage);
+                total
+            });
+        Some(PlanningFailure { errors, usage })
+    }
+}
+
+/// The failed head attempt `head`'s check argv and its failing check lines (as
+/// `worker::failing_lines` picks them from the check's output), each bounded, for a
+/// stuck task's headless `failed[]` entry (#798). Each is `None` when not recorded:
+/// no policy, no check run, a passing check, or no line picked.
+#[must_use]
+pub fn head_check_detail(
+    tasks: &TaskControl,
+    head: u64,
+) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let Some(task) = tasks
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.tasks.iter().find(|task| task.id == head))
+        .filter(|task| task.status == TaskStatus::Failed)
+    else {
+        return (None, None);
+    };
+    let check = task.policy.as_ref().map(|policy| {
+        policy
+            .check
+            .iter()
+            .take(CHECK_ARGS_LIMIT)
+            .map(|arg| clean(arg, DETAIL_LIMIT))
+            .collect()
+    });
+    let lines = tasks
+        .store()
+        .evidence(head)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<crate::worker::Evidence>(&raw).ok())
+        .and_then(|evidence| evidence.check)
+        .filter(|receipt| !crate::worker::check_passed(receipt))
+        .and_then(|receipt| crate::worker::output_tail(&receipt))
+        .map(|(_, tail)| crate::worker::failing_lines(&tail))
+        .map(|picked| {
+            picked
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| clean(line, DETAIL_LIMIT))
+                .collect::<Vec<_>>()
+        })
+        .filter(|lines| !lines.is_empty());
+    (check, lines)
 }

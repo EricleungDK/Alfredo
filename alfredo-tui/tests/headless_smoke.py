@@ -228,7 +228,7 @@ class HeadlessSmoke(unittest.TestCase):
         for item in result['failed']:
             self.assertTrue(item['title'] and item['reason'])
         first, blocked = result['failed']
-        self.assertEqual(set(first), {'id', 'title', 'reason', 'last_failure'})
+        self.assertEqual(set(first), {'id', 'title', 'reason', 'last_failure', 'check'})
         self.assertEqual(first['last_failure'], 'Model returned no FILE blocks')
         self.assertIn(first['last_failure'], first['reason'])
         self.assertEqual(set(blocked), {'id', 'title', 'reason'})

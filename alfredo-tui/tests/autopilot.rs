@@ -264,6 +264,23 @@ fn good_calc() -> String {
 fn bad_calc() -> String {
     files("calc.py", "def answer():\n    return 41\n")
 }
+/// Wrong content that differs on each attempt (`Repair #N:` returns `41 - N`), so no
+/// repair returns the attempt before it unchanged (#797 stops two such repairs early).
+fn changing_bad_calc(prompt: &str) -> String {
+    let repaired: u32 = repaired_task(prompt);
+    files(
+        "calc.py",
+        &format!("def answer():\n    return {}\n", 41 - repaired),
+    )
+}
+/// `N` of a `Repair #N:` worker prompt (the task it repairs), else 0.
+fn repaired_task(prompt: &str) -> u32 {
+    prompt
+        .strip_prefix("Implement this task: Repair #")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
 fn app() -> String {
     files(
         "app.py",
@@ -1039,7 +1056,137 @@ fn exhausted_repairs_hold_the_task_block_dependents_and_integrate_independent_wo
     );
 }
 
-/// The two-task plan whose worker and first repair write wrong content; the owner's
+/// One task (make `answer()` return 42) whose worker answers `answer` with the
+/// returned value for the original attempt (`0`) and for each repair (`1..`), or
+/// with 42 once `fixed` is set.
+fn one_task_server(answer: fn(usize) -> u32, fixed: Arc<AtomicBool>) -> Server {
+    Server::new(move |request, _| {
+        if planner(request) {
+            return json!({"tasks": [
+                {"title": "Make answer return 42", "acceptance": ["answer() returns 42"], "model": "fixture",
+                 "dependencies": [], "policy": {"files": ["calc.py"], "check": check("from calc import answer; assert answer() == 42")}},
+            ]})
+            .to_string();
+        }
+        if fixed.load(Ordering::SeqCst) {
+            return good_calc();
+        }
+        // Task 1 is the original; `Repair #N:` repairs task N, so it is attempt N.
+        let attempt = repaired_task(&worker_prompt(request)) as usize;
+        files(
+            "calc.py",
+            &format!("def answer():\n    return {}\n", answer(attempt)),
+        )
+    })
+}
+
+fn one_task_go(
+    fixture: &Fixture,
+    server: &Server,
+    runtime: &Runtime,
+    max_repairs: u32,
+) -> (Autopilot, TaskControl) {
+    let mut control = control(fixture, server, runtime);
+    let mut autopilot = Autopilot::open(&fixture.directory(), "default").unwrap();
+    autopilot
+        .start("Make answer return 42", "fixture", max_repairs, &control)
+        .unwrap();
+    drive(&mut autopilot, &mut control, runtime, "done", finished);
+    (autopilot, control)
+}
+
+fn one_task_run(max_repairs: u32, answer: fn(usize) -> u32) -> (Autopilot, TaskControl, Fixture) {
+    let fixture = Fixture::new();
+    let server = one_task_server(answer, Arc::new(AtomicBool::new(false)));
+    let runtime = Runtime::new().unwrap();
+    let (autopilot, control) = one_task_go(&fixture, &server, &runtime, max_repairs);
+    (autopilot, control, fixture)
+}
+
+fn repair_count(fixture: &Fixture) -> usize {
+    let snapshot = fixture.store.snapshot().unwrap();
+    snapshot
+        .tasks
+        .iter()
+        .filter(|task| task.repair_of.is_some())
+        .count()
+}
+
+/// Issue #797: two repairs in a row that return the attempt before them unchanged
+/// stop the task with budget left; the reason says the check may be wrong.
+#[test]
+fn two_no_change_repairs_stop_the_task_with_budget_left_and_say_the_check_may_be_wrong() {
+    let (autopilot, control, fixture) = one_task_run(3, |_| 41);
+    let status = autopilot.status(&control).unwrap();
+    assert_eq!(status.state, RunState::Failed);
+    assert_eq!(repair_count(&fixture), 2, "no third identical repair");
+    let report = autopilot.report().unwrap();
+    assert!(
+        report.contains("failed; 2 repairs returned no change; the check may be wrong"),
+        "{report}"
+    );
+    assert!(!report.contains("repair budget exhausted"), "{report}");
+    assert!(report.contains("Last failure: "), "{report}");
+    assert!(report.contains("/repair 3 <hint>"), "{report}");
+    let outcomes = autopilot.outcomes(&control);
+    let reason = outcomes[0].result.clone().unwrap().unwrap_err();
+    assert!(reason.contains("the check may be wrong"), "{reason}");
+    assert!(outcomes[0].last_failure.is_some(), "{outcomes:?}");
+}
+
+/// Issue #797: with `--max-repairs 2` the run ends where it did, with the new reason.
+#[test]
+fn two_no_change_repairs_at_a_budget_of_two_end_with_the_check_may_be_wrong_reason() {
+    let (autopilot, _control, fixture) = one_task_run(2, |_| 41);
+    assert_eq!(repair_count(&fixture), 2);
+    let report = autopilot.report().unwrap();
+    assert!(report.contains("the check may be wrong"), "{report}");
+    assert!(!report.contains("repair budget exhausted"), "{report}");
+}
+
+/// Issue #797: after a no-change stop, `--resume` names `/repair` as after a spent
+/// budget, and the owner's `/repair` re-enters the loop and can still succeed.
+#[test]
+fn the_owners_repair_after_a_no_change_stop_reenters_the_loop_and_is_accepted() {
+    let fixture = Fixture::new();
+    let fixed = Arc::new(AtomicBool::new(false));
+    let server = one_task_server(|_| 41, fixed.clone());
+    let runtime = Runtime::new().unwrap();
+    let (mut autopilot, mut control) = one_task_go(&fixture, &server, &runtime, 3);
+    assert!(autopilot.report().unwrap().contains("check may be wrong"));
+    let resume = autopilot.resume(&control).unwrap_err();
+    assert!(resume.contains("/repair 3 <hint>"), "{resume}");
+    fixed.store(true, Ordering::SeqCst);
+    assert_eq!(owner_repair(&mut control, &runtime, 3, "return 42"), 4);
+    drive(
+        &mut autopilot,
+        &mut control,
+        &runtime,
+        "repaired",
+        |autopilot, control| {
+            autopilot
+                .status(control)
+                .is_some_and(|status| status.state == RunState::Done)
+        },
+    );
+    let report = autopilot.report().unwrap();
+    assert!(report.contains("via repair #4"), "{report}");
+}
+
+/// Issue #797 guard: a no-change repair followed by a changed one resets the count, so
+/// the repairs go on until the budget is spent.
+#[test]
+fn a_changed_repair_after_a_no_change_one_resets_the_count_and_repairs_continue() {
+    // Attempts: original 41, repair 41 (no change), repair 40 (changed), repair 40 (no change).
+    let (autopilot, _control, fixture) =
+        one_task_run(3, |attempt| if attempt < 2 { 41 } else { 40 });
+    assert_eq!(repair_count(&fixture), 3, "{:?}", autopilot.report());
+    let report = autopilot.report().unwrap();
+    assert!(report.contains("repair budget exhausted (3/3)"), "{report}");
+    assert!(!report.contains("check may be wrong"), "{report}");
+}
+
+/// The two-task plan whose worker and first repair write (differently) wrong content; the owner's
 /// `/repair` (title `Repair #3:`) gets the right content once `fixed` is set.
 fn repair_recovery_server(fixed: Arc<AtomicBool>) -> Server {
     Server::new(move |request, _| {
@@ -1056,7 +1203,7 @@ fn repair_recovery_server(fixed: Arc<AtomicBool>) -> Server {
         {
             good_calc()
         } else {
-            bad_calc()
+            changing_bad_calc(&prompt)
         }
     })
 }
@@ -2120,7 +2267,7 @@ fn planner_prompt_over_num_ctx_stops_on_first_attempt() {
 
 /// The two-task plan while the model server drops every worker request (`down`); once
 /// it is back, the repair (`Repair #3:`, task ids 1 and 2 are the plan) and the
-/// dependent get good content. With `bad_repair`, the repair still writes wrong code.
+/// dependent get good content. With `bad_repair`, each repair still writes (differently) wrong code.
 fn flaky_server(down: Arc<AtomicBool>, bad_repair: bool) -> Server {
     Server::new(move |request, _| {
         if planner(request) {
@@ -2133,7 +2280,7 @@ fn flaky_server(down: Arc<AtomicBool>, bad_repair: bool) -> Server {
         if prompt.starts_with("Implement this task: Add app") {
             app()
         } else if bad_repair {
-            bad_calc()
+            changing_bad_calc(&prompt)
         } else {
             good_calc()
         }

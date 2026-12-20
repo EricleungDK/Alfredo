@@ -7,6 +7,7 @@
 //! its Approval gate is answered by a scripted [`Policy`], never by a skip mode.
 use alfredo_tui::{
     autopilot::{
+        failure::{head_check_detail, PlanningFailure},
         name_stopped_task, reentry_next_line, retry_wait, RetryWait, RunState, Status, TaskOutcome,
         RETRY_RESTART_LIMIT,
     },
@@ -192,6 +193,49 @@ fn failed_reason(outcome: &TaskOutcome, reason: &str) -> String {
     match &outcome.last_failure {
         Some(failure) => format!("{reason}; last failure: {failure}"),
         None => reason.to_owned(),
+    }
+}
+
+/// Issue #798: what `failed[]` keeps to diagnose a failure once the state is gone. A
+/// stuck task whose head attempt failed gains `check` (that attempt's check argv) and
+/// `failing_lines` (its failing check lines), from `detail(head)`; the run-level
+/// planning-failure entry gains `planning_errors` (every attempt's error, in order)
+/// and `planner_usage`. Absent data leaves its field out.
+fn keep_failure_detail(
+    result: &mut serde_json::Value,
+    outcomes: &[TaskOutcome],
+    detail: impl Fn(u64) -> (Option<Vec<String>>, Option<Vec<String>>),
+    planning: Option<PlanningFailure>,
+) {
+    let Some(entries) = result["failed"].as_array_mut() else {
+        return;
+    };
+    for entry in entries.iter_mut() {
+        let outcome = entry["id"]
+            .as_u64()
+            .and_then(|id| outcomes.iter().find(|outcome| outcome.id == id))
+            .filter(|outcome| outcome.last_failure.is_some());
+        if let Some(outcome) = outcome {
+            let (check, lines) = detail(outcome.head);
+            if let Some(check) = check {
+                entry["check"] = check.into();
+            }
+            if let Some(lines) = lines {
+                entry["failing_lines"] = lines.into();
+            }
+        }
+    }
+    let Some(planning) = planning else {
+        return;
+    };
+    if let Some(entry) = entries
+        .iter_mut()
+        .find(|entry| entry["id"].is_null() && entry["title"] == "autopilot")
+    {
+        entry["planning_errors"] = planning.errors.into();
+        if let Some(usage) = planning.usage {
+            entry["planner_usage"] = usage.json();
+        }
     }
 }
 
@@ -547,6 +591,12 @@ pub fn run(options: Options) -> Result<i32, String> {
                 name_stopped_task(&mut result, id);
                 say(reentry_next_line(&work.tasks, id));
             }
+            keep_failure_detail(
+                &mut result,
+                &outcomes,
+                |head| head_check_detail(&work.tasks, head),
+                work.autopilot.planning_failure(),
+            );
             result["usage"] = work.autopilot.usage(&work.tasks).json();
             if let Some(changes) = work.autopilot.changes() {
                 result["changes"] = changes.json();
