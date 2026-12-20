@@ -18,7 +18,9 @@ run gets a linked `/repair` with the failure summary as reason, bounded by
 `--max-repairs N` per task (default 3, 0 disables); an accepted repair is
 `/resolve-repair`ed so dependents proceed. Each repair prompt starts with a short
 "What is still failing" section (failing test names, assertion/error lines and
-`-`/`+` diff lines, at most 30 lines / 2 KiB) before the full prior evidence. A
+`-`/`+` diff lines, at most 30 lines / 2 KiB) before the full prior evidence. For a
+`python -c CODE` check whose traceback ends in a bare `AssertionError` with no source
+line, it shows the assert statements of CODE's failing line instead. A
 failed repair whose files equal its parent attempt's is recorded as `No change
 from previous attempt`, and the next repair says so and starts a fresh Local Agent
 conversation. Repair sampling temperature
