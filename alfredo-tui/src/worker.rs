@@ -1268,6 +1268,86 @@ pub fn failing_lines(output: &str) -> String {
     result
 }
 
+/// Longest check source line shown for a bare `-c` assertion.
+const CHECK_SOURCE_BYTES: usize = 512;
+
+/// [`failing_lines`] for the output of `check`. When `check` is `python -c CODE`
+/// and a traceback ends in a bare `AssertionError` under a `File "<string>", line N`
+/// frame with no source line (Python before 3.13), line N's assert statements
+/// from CODE stand in for the missing source line (#796).
+pub fn check_failing_lines(check: &[String], output: &str) -> String {
+    let Some(code) = python_c_code(check) else {
+        return failing_lines(output);
+    };
+    let mut lines: Vec<String> = output.lines().map(str::to_string).collect();
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].trim() == "AssertionError" {
+            let above = lines[..index]
+                .iter()
+                .rposition(|l| !l.trim().is_empty())
+                .map(|i| lines[i].trim_start());
+            let number = above
+                .and_then(|frame| frame.strip_prefix("File \"<string>\", line "))
+                .and_then(|rest| rest.split(',').next())
+                .and_then(|n| n.trim().parse::<usize>().ok());
+            if let Some(source) = number.and_then(|n| asserts_on_line(code, n)) {
+                lines.insert(index, format!("    {source}"));
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    failing_lines(&lines.join("\n"))
+}
+
+/// CODE of a `python -c CODE` argv, interpreter flags allowed before `-c`.
+fn python_c_code(check: &[String]) -> Option<&str> {
+    let (program, args) = check.split_first()?;
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let version = name.strip_prefix("python")?;
+    if !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-c" => return args.next().map(String::as_str),
+            "-W" | "-X" => {
+                args.next();
+            }
+            flag if flag.starts_with('-') && flag != "-" && flag != "-m" => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The `;`-separated assert statements on 1-based `line` of `code`, bounded.
+fn asserts_on_line(code: &str, line: usize) -> Option<String> {
+    let text = code.lines().nth(line.checked_sub(1)?)?;
+    let asserts: Vec<&str> = text
+        .split(';')
+        .map(str::trim)
+        .filter(|s| {
+            s.strip_prefix("assert")
+                .is_some_and(|rest| rest.starts_with([' ', '(', '\t']))
+        })
+        .collect();
+    if asserts.is_empty() {
+        return None;
+    }
+    let joined = asserts.join("; ");
+    if joined.len() <= CHECK_SOURCE_BYTES {
+        return Some(joined);
+    }
+    let mut end = CHECK_SOURCE_BYTES - '…'.len_utf8();
+    while !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}…", &joined[..end]))
+}
+
 /// What a repair learns from its lineage before inference.
 struct Lineage {
     section: String,
@@ -1336,7 +1416,15 @@ fn lineage(store: &TaskStore, snapshot: &Snapshot, task: &Task) -> Option<Lineag
     let output = parent
         .as_ref()
         .and_then(|p| p.check.as_ref())
-        .map(|check| failing_lines(&format!("{}\n{}", check.stderr, check.stdout)))
+        .map(|check| {
+            let argv = snapshot
+                .tasks
+                .iter()
+                .find(|t| t.id == parent_id)
+                .and_then(|t| t.policy.as_ref())
+                .map_or(&[][..], |policy| policy.check.as_slice());
+            check_failing_lines(argv, &format!("{}\n{}", check.stderr, check.stdout))
+        })
         .unwrap_or_default();
     if output.is_empty() {
         let brief: String = crate::dashboard::single_line(detail)
