@@ -117,7 +117,10 @@ class AutopilotServer:
                     elif prompt.startswith('Implement this task: Repair #'):
                         wrong = fixture.bad_repairs and not fixture.fixed
                         marker = 'BADREPAIR' if wrong else 'REPAIR'
-                        content = json.dumps({'files': [{'path': 'calc.py', 'content': 'def answer():\n    return %d\n' % (41 if wrong else 42)}]})
+                        # A wrong repair differs from every earlier attempt (`Repair #N:` returns
+                        # 41 - N), so two identical repairs never stop the task early (#797).
+                        repaired = int(prompt[len('Implement this task: Repair #'):].split(':', 1)[0])
+                        content = json.dumps({'files': [{'path': 'calc.py', 'content': 'def answer():\n    return %d\n' % (41 - repaired if wrong else 42)}]})
                     elif prompt.startswith('Implement this task: Make answer'):
                         marker = 'CALC'
                         content = json.dumps({'files': [{'path': 'calc.py', 'content': 'def answer():\n    return %d\n' % (42 if fixture.single_task else 41)}]})
