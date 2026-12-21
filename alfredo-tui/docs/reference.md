@@ -18,10 +18,15 @@ run gets a linked `/repair` with the failure summary as reason, bounded by
 `--max-repairs N` per task (default 3, 0 disables); an accepted repair is
 `/resolve-repair`ed so dependents proceed. Each repair prompt starts with a short
 "What is still failing" section (failing test names, assertion/error lines and
-`-`/`+` diff lines, at most 30 lines / 2 KiB) before the full prior evidence. A
+`-`/`+` diff lines, at most 30 lines / 2 KiB) before the full prior evidence. For a
+`python -c CODE` check whose traceback ends in a bare `AssertionError` with no source
+line, it shows the assert statements of CODE's failing line instead. A
 failed repair whose files equal its parent attempt's is recorded as `No change
 from previous attempt`, and the next repair says so and starts a fresh Local Agent
-conversation. Repair sampling temperature
+conversation. After two such repairs in a row autopilot starts no further repair for
+that task, even with budget left: it stops like a spent budget, with the reason
+`failed; 2 repairs returned no change; the check may be wrong` (a changed attempt in
+between resets the count). Repair sampling temperature
 stays 0 for the first repair, then steps 0.3 → 0.6 → 0.8 (cap) after two or more
 failed attempts, one extra step after no progress. When a reply hits the
 4096-token limit (`Model output hit the 4096-token limit`), the next repair
@@ -197,7 +202,9 @@ as usual. Interrupted repair runs are not covered yet.
 A failed autopilot summary says why. For a task whose repair budget is spent, the
 summary adds `Last failure:` (one line of the last attempt's recorded cause, such as
 `Model returned no FILE blocks`) and `Next:` (`Try a larger model, /repair ID <hint>,
-or raise --max-repairs`). A planner reply that is not the plan JSON is reported as
+or raise --max-repairs`). A task stopped after two no-change repairs gets the same
+`Last failure:` line and `Next: Check that the task's check is right, then /repair ID
+<hint>, or try a larger model`; `/repair` and `/resume` treat it as a spent budget. A planner reply that is not the plan JSON is reported as
 `The model did not return a valid plan (expected JSON). Try a larger model or /plan
 to inspect its answer`; the parser detail stays in the plan panel, the saved planner outcome and the
 retry feedback sent to the model.
@@ -255,7 +262,7 @@ name that does not exist exits 2 with `use --new-mission NAME to create it`). Ea
 line on stderr (`plan drafted`, `#1 approved`, `#1 check failed → repair #3`; a repair
 names its trigger: `check failed`, `no files changed` or `worker failed`;
 `done 2/2 alfredo/go-ab12`). On exit stdout carries exactly one JSON object:
-`{model, state, goal, branch, accepted, total, repairs, failed:[{id,title,reason[,last_failure]}], usage[, changes]}` with
+`{model, state, goal, branch, accepted, total, repairs, failed:[{id,title,reason[,last_failure][,check][,failing_lines][,planning_errors][,planner_usage]}], usage[, changes]}` with
 `state` one of `done`, `partial`, `failed` or `paused`. `usage` is
 `{prompt_tokens, completion_tokens, model_seconds}`, the same totals as the `/go` summary line:
 planner, worker and repair calls summed from the server's `prompt_eval_count`, `eval_count`
@@ -267,9 +274,22 @@ accepted; 1 partial, failed or interrupted; 2 setup or usage error (`--headless`
 without `--go`, with `--select` or `--doctor`, no repository, no
 sandbox, Ollama unreachable, model not installed; these print `Error: …` on stderr and
 nothing on stdout, checked before planning with the `--doctor` model checks). A failed
-task that ends with its repair budget spent (or a failed worker) adds `last_failure`, the same bounded one-line
+task that ends with its repair budget spent, after two no-change repairs (or a failed worker) adds `last_failure`, the same bounded one-line
 summary the TUI shows (for example `No files changed: …` or `Check failed (exit 1): stderr: AssertionError`; a failed check ends with its key error line), and `reason`
-and the `#1 failed: …` stderr line end with `; last failure: <that line>`. A failed
+and the `#1 failed: …` stderr line end with `; last failure: <that line>`. Such a task's
+entry also keeps, so the failure can be diagnosed once the state directory is gone,
+`check` (the failed attempt's check argv as an array of strings, at most 64 arguments of
+1024 bytes each) and `failing_lines` (that check's failing test names, assertion/error
+lines and `-`/`+` diff lines, as the repair prompt's "What is still failing" section picks
+them: an array of at most 30 lines, 2 KiB in all). A run that failed while planning (no
+plan saved) adds to its `{id:null,title:"autopilot"}` entry `planning_errors` (every
+planning attempt's error in order, with the parser or validation detail, each at most
+1024 bytes) and `planner_usage` (the same `{prompt_tokens, completion_tokens,
+model_seconds}` shape as `usage`, summed over the planning attempts; the run's `usage`
+counts only a saved plan's planner call, so its counts stay `null` here). Each field is left
+out when there is nothing recorded for it, except `check`: it is the task's configured
+check argv, so it is present even when the failed attempt never ran its check (then
+`failing_lines` is left out). A failed
 run ends with `failed 0/0: <reason>` on stderr as well as in the JSON. When autopilot
 pauses itself (a command it could not record, such as `Command history capacity
 reached; start another conversation`, or a refusal it cannot get past), the reason is

@@ -80,14 +80,7 @@ impl Plan {
                     "Plan dependencies must name distinct earlier steps (starting at 1)".into(),
                 );
             }
-            let criteria: std::collections::BTreeSet<_> =
-                step.acceptance.iter().map(|s| s.trim()).collect();
-            if step.acceptance.len() > 16
-                || criteria.len() != step.acceptance.len()
-                || step.acceptance.iter().any(|s| !text(s, 1024))
-            {
-                return Err("Acceptance criteria need at most 16 distinct nonempty lines of up to 1024 bytes".into());
-            }
+            step.validate_acceptance(index + 1)?;
             if step.policy.files.is_empty() {
                 return Err(format!(
                     "Task {} lists no policy files; every task must write at least one file.",
@@ -98,6 +91,42 @@ impl Plan {
         }
         if serde_json::to_vec(self).map_err(|e| e.to_string())?.len() > 128 * 1024 {
             return Err("Plan exceeds 128 KiB".into());
+        }
+        Ok(())
+    }
+}
+
+impl Step {
+    /// Names the task, criterion and reason so a planner retry can fix the one
+    /// line at fault. Control characters never reach here: `reject_hidden_text`
+    /// refuses them first, naming the same task and criterion.
+    fn validate_acceptance(&self, task: usize) -> Result<(), String> {
+        if self.acceptance.len() > 16 {
+            return Err(format!(
+                "Plan task {task} has {} acceptance criteria; at most 16 are allowed",
+                self.acceptance.len()
+            ));
+        }
+        for (index, line) in self.acceptance.iter().enumerate() {
+            let n = index + 1;
+            if line.trim().is_empty() {
+                return Err(format!("Plan task {task} acceptance {n} is blank"));
+            }
+            if line.len() > 1024 {
+                return Err(format!(
+                    "Plan task {task} acceptance {n} is {} bytes; at most 1024 are allowed",
+                    line.len()
+                ));
+            }
+            if let Some(earlier) = self.acceptance[..index]
+                .iter()
+                .position(|other| other.trim() == line.trim())
+            {
+                return Err(format!(
+                    "Plan task {task} acceptance {n} duplicates acceptance {}",
+                    earlier + 1
+                ));
+            }
         }
         Ok(())
     }

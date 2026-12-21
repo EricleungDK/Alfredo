@@ -6588,6 +6588,128 @@ fn failing_lines_lead_with_assertions_and_stay_bounded() {
     assert_eq!(worker::failing_lines("all good\n"), "");
 }
 
+/// Python before 3.13 prints no source line for a `-c` frame (#796).
+const BARE_C_TRACEBACK: &str = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nAssertionError\n";
+
+fn argv(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn bare_assertion_from_python_c_check_names_the_check_asserts() {
+    let check = argv(&["python3", "-c", "assert 1==1; assert 'a'=='b'"]);
+    assert_eq!(
+        worker::check_failing_lines(&check, BARE_C_TRACEBACK),
+        "    assert 1==1; assert 'a'=='b'\nAssertionError"
+    );
+    // Interpreter flags before `-c`; line N picks the line; other statements dropped.
+    let check = argv(&[
+        "/usr/bin/python3",
+        "-B",
+        "-W",
+        "ignore",
+        "-c",
+        "x = 1\nassert x == 1\nprint(x); assert x == 2; y = 3",
+    ]);
+    let output = "Traceback (most recent call last):\n  File \"<string>\", line 3, in <module>\nAssertionError\n";
+    assert_eq!(
+        worker::check_failing_lines(&check, output),
+        "    assert x == 2\nAssertionError"
+    );
+    // A versioned interpreter name is still Python.
+    let check = argv(&["/usr/bin/python3.12", "-c", "assert 1==1; assert 'a'=='b'"]);
+    assert_eq!(
+        worker::check_failing_lines(&check, BARE_C_TRACEBACK),
+        "    assert 1==1; assert 'a'=='b'\nAssertionError"
+    );
+    let check = argv(&["python", "-c", "import m\nassert m.f() == 2"]);
+    let output = "Traceback (most recent call last):\n  File \"<string>\", line 2, in <module>\nAssertionError\n";
+    assert_eq!(
+        worker::check_failing_lines(&check, output),
+        "    assert m.f() == 2\nAssertionError"
+    );
+}
+
+#[test]
+fn check_asserts_stay_bounded_and_sanitized() {
+    let long = format!("assert '{}' == 'b'", "a".repeat(5000));
+    let lines = worker::check_failing_lines(&argv(&["python3", "-c", &long]), BARE_C_TRACEBACK);
+    assert!(lines.ends_with("\nAssertionError"), "{lines}");
+    assert!(lines.len() <= 2048, "{}", lines.len());
+    let hidden = "assert 'a' == '\u{1b}[2J\u{7}b'";
+    let lines = worker::check_failing_lines(&argv(&["python3", "-c", hidden]), BARE_C_TRACEBACK);
+    assert!(lines.contains("assert 'a' =="), "{lines}");
+    assert!(
+        !lines.contains('\u{1b}') && !lines.contains('\u{7}'),
+        "{lines}"
+    );
+}
+
+#[test]
+fn other_checks_and_messaged_assertions_keep_failing_lines() {
+    let c = argv(&["python3", "-c", "assert 1==1; assert 'a'=='b'"]);
+    let module = argv(&["python3", "-m", "unittest", "t.py"]);
+    let script = argv(&["python3", "t.py"]);
+    let messaged = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nAssertionError: boom\n";
+    let shown = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n    assert 1==1; assert 'a'=='b'\n                        ^^^^^^^^\nAssertionError\n";
+    let file = "Traceback (most recent call last):\n  File \"t.py\", line 1, in <module>\nAssertionError\n";
+    for (check, output) in [
+        (&module, BARE_C_TRACEBACK),
+        (&script, BARE_C_TRACEBACK),
+        (&c, messaged),
+        (&c, shown),
+        (&c, file),
+        (&argv(&["sh", "-c", "assert 1==2"]), BARE_C_TRACEBACK),
+        // A `-c` after a script, a module or stdin belongs to that program.
+        (
+            &argv(&["python3", "t.py", "-c", "assert 1==2"]),
+            BARE_C_TRACEBACK,
+        ),
+        (
+            &argv(&["python3", "-m", "m", "-c", "assert 1==2"]),
+            BARE_C_TRACEBACK,
+        ),
+        (
+            &argv(&["python3", "-", "-c", "assert 1==2"]),
+            BARE_C_TRACEBACK,
+        ),
+    ] {
+        assert_eq!(
+            worker::check_failing_lines(check, output),
+            worker::failing_lines(output),
+            "{check:?}"
+        );
+    }
+    assert_eq!(worker::failing_lines(messaged), "AssertionError: boom");
+    assert_eq!(worker::failing_lines(BARE_C_TRACEBACK), "AssertionError");
+}
+
+#[tokio::test]
+async fn repair_section_shows_python_c_asserts_for_a_bare_assertion_error() {
+    let fixture = Fixture::new();
+    commit_files(&fixture, &[("calc.py", "")]);
+    // The hook prints the traceback the way Python before 3.13 does: no source line.
+    // A check argument holds no control characters, so the code is one line.
+    let code = "import sys; sys.excepthook = lambda *a: sys.stderr.write('Traceback (most recent call last):\\n  File \"<string>\", line 1, in <module>\\nAssertionError\\n'); assert 1==1; assert 'a'=='b'";
+    fixture.action(Action::Permit {
+        task: 1,
+        policy: WorkPolicy {
+            files: vec!["calc.py".into()],
+            check: argv(&["/usr/bin/python3", "-B", "-c", code]),
+        },
+    });
+    fixture.action(Action::Approve { task: 1 });
+    let (_, detail) = run_captured(&fixture, 1, "x = 1\n", None).await;
+    assert!(detail.starts_with("Check failed (exit 1)"), "{detail}");
+    let second = repair_of(&fixture, 1);
+    let (request, _) = run_captured(&fixture, second, "x = 2\n", None).await;
+    let section = failing_section(&last_prompt(&request));
+    assert!(
+        section.contains("    assert 1==1; assert 'a'=='b'\nAssertionError"),
+        "{section}"
+    );
+}
+
 fn blocks(files: &[(&str, &str)]) -> String {
     files
         .iter()

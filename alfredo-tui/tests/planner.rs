@@ -2168,3 +2168,44 @@ fn plan_draft_check_line_single_quotes_an_argument_with_a_space() {
         control.planner.view()
     );
 }
+
+#[test]
+fn acceptance_rejection_names_the_task_criterion_and_reason() {
+    let ok = |i: usize| format!("Criterion {i} holds");
+    let cases: [(usize, Vec<String>, &str); 5] = [
+        (
+            0,
+            (1..=17).map(ok).collect(),
+            "Plan task 1 has 17 acceptance criteria; at most 16 are allowed",
+        ),
+        (
+            0,
+            vec![ok(1), "same".into(), " same ".into()],
+            "Plan task 1 acceptance 3 duplicates acceptance 2",
+        ),
+        (
+            1,
+            vec![ok(1), ok(2), ok(3), "   ".into()],
+            "Plan task 2 acceptance 4 is blank",
+        ),
+        (
+            1,
+            vec![ok(1), "x".repeat(1025)],
+            "Plan task 2 acceptance 2 is 1025 bytes; at most 1024 are allowed",
+        ),
+        (
+            0,
+            vec!["界".repeat(400)],
+            "Plan task 1 acceptance 1 is 1200 bytes; at most 1024 are allowed",
+        ),
+    ];
+    for (task, criteria, expected) in cases {
+        let mut invalid = plan();
+        invalid.tasks[task].acceptance = criteria;
+        assert_eq!(invalid.validate().unwrap_err(), expected);
+    }
+    let mut boundary = plan();
+    boundary.tasks[0].acceptance = (1..=16).map(ok).collect();
+    boundary.tasks[1].acceptance = vec!["x".repeat(1024)];
+    boundary.validate().unwrap();
+}
