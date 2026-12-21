@@ -6616,6 +6616,12 @@ fn bare_assertion_from_python_c_check_names_the_check_asserts() {
         worker::check_failing_lines(&check, output),
         "    assert x == 2\nAssertionError"
     );
+    // A versioned interpreter name is still Python.
+    let check = argv(&["/usr/bin/python3.12", "-c", "assert 1==1; assert 'a'=='b'"]);
+    assert_eq!(
+        worker::check_failing_lines(&check, BARE_C_TRACEBACK),
+        "    assert 1==1; assert 'a'=='b'\nAssertionError"
+    );
     let check = argv(&["python", "-c", "import m\nassert m.f() == 2"]);
     let output = "Traceback (most recent call last):\n  File \"<string>\", line 2, in <module>\nAssertionError\n";
     assert_eq!(
@@ -6654,6 +6660,19 @@ fn other_checks_and_messaged_assertions_keep_failing_lines() {
         (&c, shown),
         (&c, file),
         (&argv(&["sh", "-c", "assert 1==2"]), BARE_C_TRACEBACK),
+        // A `-c` after a script, a module or stdin belongs to that program.
+        (
+            &argv(&["python3", "t.py", "-c", "assert 1==2"]),
+            BARE_C_TRACEBACK,
+        ),
+        (
+            &argv(&["python3", "-m", "m", "-c", "assert 1==2"]),
+            BARE_C_TRACEBACK,
+        ),
+        (
+            &argv(&["python3", "-", "-c", "assert 1==2"]),
+            BARE_C_TRACEBACK,
+        ),
     ] {
         assert_eq!(
             worker::check_failing_lines(check, output),
